@@ -1,64 +1,40 @@
 #!/usr/bin/env python3
 """
-run_ragas_eval.py
-=================
+run_ragas_eval.py (Adjusted — Map-Reduce Evidence Verification & Unified BGE-M3 Embedding)
+==========================================================================================
 Evaluator Metrik RAGAS + Ekstraksi Reasoning Lengkap untuk Scenario-Perikanan-QA
-(Data Eksperimen M Arjun Dewana: Naive RAG & Federated/MiniRAG).
+(Data Eksperimen M Arjun Dewana — tanpa mengubah isi data input).
 
-Mendukung 3 Model LLM Judge sesuai spesifikasi tugas:
-  1. OpenAI GPT-4o           : --provider openai --model gpt-4o
-  2. Ollama Gemma4:26B       : --provider ollama --model gemma4:26b (think: false)
-  3. Ollama Gemma4:31B       : --provider ollama --model gemma4:31b (think: false)
+Penyesuaian & Optimalisasi Utama:
+  1. Standardized Embedding (`bge-m3:latest` via Ollama untuk SEMUA 4 model judge:
+     GPT-4o, Gemma3:12B, Gemma4:26B, dan Gemma4:31B) agar perbandingan Answer Correctness adil.
+  2. Evidence Map -> Final Reduce (Chunked Verification + Overlap):
+     - Menghapus pemotongan tengah 80.000 karakter.
+     - Memecah konteks ~152K karakter secara presisi di batas `chunk_id` (regex)
+       menjadi potongan <= 25.000 karakter dengan overlap antar batch.
+     - Tahap MAP menyisir 100% potongan sampai ujung untuk mengekstrak bukti/pasal
+       relevan (menyaring noise lintas UU seperti KUHP).
+     - Tahap REDUCE menggabungkan seluruh bukti terpencar untuk verifikasi akhir
+       sekaligus (mendukung kasus multi-hop lintas pasal) dengan `num_ctx=16384`.
+  3. Pemisahan Ekstraksi Klaim Atomik untuk Context Recall + Kalibrasi Prompt Ketat
+     (wajib bukti eksplisit, larangan asumsi implisit & larangan mengarang chunk_id).
+  4. Penamaan Output Terpisah dengan akhiran `_adjusted` (kustomisasi lewat `--run-suffix`)
+     agar tidak menimpa hasil eksperimen sebelumnya.
 
-Keluaran (Output) untuk setiap dataset & model judge:
-  A. Tiga (3) file CSV terpisah per metrik mengikuti format `contoh_output/`
-     beserta output reasoning RAGAS:
-     1) faithfulness_perikanan_<system>_<judge>.csv
-        Kolom:
-        - ID_QA
-        - question
-        - answer
-        - response_<sys_tag>
-        - retrieved_contexts_<sys_tag>
-        - contexts_<sys_tag>
-        - Statements_<sys_tag>
-        - Verdicts_Object_<sys_tag>  (list of dicts: [{'statement': ..., 'reason': ..., 'verdict': 1/0}])
-        - Verdicts_Score_<sys_tag>   (list of floats: [1.0, 0.0, ...])
-        - Faithfulness_Score_<sys_tag>
-        - Faithfulness_Reasoning_<sys_tag>
-     2) context_recall_perikanan_<system>_<judge>.csv
-        Kolom:
-        - ID_QA
-        - question
-        - ground_truth
-        - Context_Recall_Score_<sys_tag>
-        - Context_Recall_Reasoning_<sys_tag> ({'summary': 'k/N', 'classifications': [{'statement': ..., 'reason': ..., 'attributed': 1/0}]})
-     3) answer_correctness_perikanan_<system>_<judge>.csv
-        Kolom:
-        - ID_QA
-        - question
-        - response
-        - reference
-        - Answer_Correctness_Score            (0.75 * f1 + 0.25 * similarity)
-        - Answer_Correctness_f1_score
-        - Answer_Correctness_similarity_score
-        - is_exact_match
-        - classification                      ({'TP': [...], 'FP': [...], 'FN': [...], 'reasoning': '...'})
-        - f1_details                          ({'tp_count': ..., 'fp_count': ..., 'fn_count': ..., 'precision': ..., 'recall': ..., 'f1': ...})
-
-  B. File CSV Gabungan + Summary mengikuti format `input/perikanan_*_eval_*judge.csv`:
-     4) perikanan_<system>_eval_<judge>.csv
-     5) perikanan_<system>_eval_<judge>_summary.csv
+Mendukung 4 Model LLM Judge:
+  1. OpenAI GPT-4o           : --judge gpt-4o
+  2. Ollama Gemma3:12B       : --judge gemma3:12b (non-thinking)
+  3. Ollama Gemma4:26B       : --judge gemma4:26b (think: false)
+  4. Ollama Gemma4:31B       : --judge gemma4:31b (think: false)
 """
 
 import argparse
 import json
-import math
 import os
 import re
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, TypedDict
 
 import numpy as np
 import pandas as pd
@@ -67,11 +43,13 @@ from tqdm import tqdm
 
 
 # ==============================================================================
-# 1. PROMPT RAGAS DENGAN REASONING EKSPLISIT (BAHASA INDONESIA)
+# 1. PROMPT RAGAS TERKALIBRASI (MAP-REDUCE EVIDENCE + STRICT REASONING)
 # ==============================================================================
 
 STATEMENT_GENERATOR_PROMPT = """Anda adalah evaluator RAGAS pada domain Hukum Perikanan Indonesia.
-Pecahlah JAWABAN sistem berikut menjadi kalimat-kalimat pernyataan faktual tunggal (atomic statements) yang berdiri sendiri, jelas, dan tanpa kata ganti yang ambigu.
+Pecahlah JAWABAN SISTEM berikut menjadi daftar pernyataan faktual tunggal (atomic statements) yang berdiri sendiri, jelas, dan tanpa kata ganti yang ambigu.
+Aturan pemecahan:
+- Jika sebuah kalimat menggabungkan beberapa dasar hukum (misal "Pasal A jo Pasal B") atau beberapa sanksi sekaligus, pecahlah menjadi pernyataan-pernyataan tunggal yang terpisah agar setiap pasal/fakta dapat diverifikasi secara presisi.
 
 PERTANYAAN:
 {question}
@@ -82,18 +60,68 @@ JAWABAN SISTEM:
 Keluarkan HANYA dalam format JSON valid berikut (tanpa teks tambahan):
 {{
   "statements": [
-    "pernyataan faktual 1",
-    "pernyataan faktual 2"
+    "pernyataan faktual tunggal 1",
+    "pernyataan faktual tunggal 2"
   ]
 }}"""
 
-FAITHFULNESS_NLI_PROMPT = """Anda adalah evaluator RAGAS untuk metrik Faithfulness pada domain Hukum Perikanan Indonesia.
-Tugas Anda adalah menilai apakah setiap pernyataan (statement) dari jawaban sistem didukung secara faktual oleh KONTEKS yang diberikan.
-Untuk setiap pernyataan:
-1. Tuliskan alasan penalaran (reason) secara jelas dengan merujuk pada isi konteks.
-2. Berikan verdict: 1 jika pernyataan didukung oleh konteks, atau 0 jika tidak didukung / halusinasi.
+GT_STATEMENT_GENERATOR_PROMPT = """Anda adalah evaluator RAGAS untuk metrik Context Recall pada domain Hukum Perikanan Indonesia.
+Pecahlah JAWABAN ACUAN (Ground Truth) berikut menjadi daftar pernyataan/klaim kunci tunggal (atomic statements) yang berdiri sendiri dan jelas.
+Aturan pemecahan:
+- Jika terdapat rujukan gabungan beberapa pasal atau beberapa unsur sanksi dalam satu kalimat, pecahlah menjadi klaim-klaim tunggal yang terpisah agar masing-masing pasal/fakta dapat diperiksa secara akurat terhadap konteks.
 
-KONTEKS:
+PERTANYAAN:
+{question}
+
+JAWABAN ACUAN (GROUND TRUTH):
+{ground_truth}
+
+Keluarkan HANYA dalam format JSON valid berikut (tanpa teks tambahan):
+{{
+  "statements": [
+    "klaim acuan tunggal 1",
+    "klaim acuan tunggal 2"
+  ]
+}}"""
+
+EVIDENCE_EXTRACTOR_PROMPT = """Anda adalah asisten ekstraksi bukti hukum untuk evaluasi RAGAS domain Hukum Perikanan Indonesia.
+Anda diberikan SATU POTONGAN KONTEKS (bagian dari dokumen yang lebih panjang) dan DAFTAR PERNYATAAN yang sedang diverifikasi.
+
+Tugas Anda:
+1. Cari fakta, ketentuan pasal, ayat, definisi, atau sanksi yang BENAR-BENAR TERTULIS di dalam POTONGAN KONTEKS ini yang relevan (mendukung, berkaitan langsung, atau membantah) terhadap salah satu atau lebih pernyataan dalam DAFTAR PERNYATAAN.
+2. Abaikan teks yang tidak relevan (misalnya pasal dari undang-undang lain yang tidak terkait dengan pernyataan).
+3. Kutip ringkas informasi faktualnya secara akurat sesuai teks, beserta nomor pasal/ayat dan `chunk_id` persis seperti yang tertulis di potongan konteks (JANGAN pernah mengarang `chunk_id` atau isi pasal dari pengetahuan luar).
+4. Jika potongan konteks ini TIDAK memuat informasi relevan sama sekali, kembalikan list kosong: {{"evidences": []}}.
+
+PERTANYAAN:
+{question}
+
+DAFTAR PERNYATAAN:
+{statements_json}
+
+POTONGAN KONTEKS:
+{context_batch}
+
+Keluarkan HANYA dalam format JSON valid berikut (tanpa teks tambahan):
+{{
+  "evidences": [
+    {{
+      "chunk_id": "<chunk-... persis seperti di teks, atau 'ENTITIES' jika berasal dari bagian Entities>",
+      "excerpt": "<kutipan/ringkasan faktual persis berdasarkan teks potongan konteks termasuk nomor Pasal/Ayat jika ada>"
+    }}
+  ]
+}}"""
+
+FAITHFULNESS_NLI_PROMPT = """Anda adalah evaluator RAGAS yang ketat untuk metrik Faithfulness pada domain Hukum Perikanan Indonesia.
+Tugas Anda adalah menilai apakah setiap pernyataan (statement) dari jawaban sistem didukung secara EKSPLISIT oleh BUKTI KONTEKS yang telah diekstrak dari seluruh dokumen.
+
+Aturan Penilaian Ketat:
+1. Berikan verdict: 1 HANYA jika pernyataan benar-benar didukung secara eksplisit oleh isi BUKTI KONTEKS (termasuk kecocokan nomor Pasal/Ayat, subjek hukum, dan besaran sanksi apabila disebutkan dalam pernyataan).
+2. Berikan verdict: 0 jika pernyataan tidak ditemukan di BUKTI KONTEKS, bertentangan, nomor pasalnya tidak cocok, atau hanya berupa asumsi/penalaran implisit dari pengetahuan luar.
+3. Anda boleh menggabungkan informasi dari beberapa bukti berbeda di dalam BUKTI KONTEKS (penalaran multi-hop) selama seluruh unsurnya tertulis secara eksplisit.
+4. Pada field "reason", tuliskan alasan singkat dan jelas dalam Bahasa Indonesia. Hanya sebutkan `chunk_id` yang benar-benar tercantum pada BUKTI KONTEKS (DILARANG mengarang `chunk_id`).
+
+BUKTI KONTEKS (GABUNGAN DARI SELURUH POTONGAN):
 {context}
 
 DAFTAR PERNYATAAN (STATEMENTS):
@@ -103,50 +131,53 @@ Keluarkan HANYA dalam format JSON valid berikut (tanpa teks tambahan):
 {{
   "verdicts": [
     {{
-      "statement": "<isi pernyataan>",
-      "reason": "<penjelasan mengapa pernyataan ini didukung atau tidak didukung oleh konteks>",
+      "statement": "<isi pernyataan persis dari daftar>",
+      "reason": "<penjelasan mengapa pernyataan ini didukung secara eksplisit atau tidak didukung oleh bukti konteks>",
       "verdict": 1
     }}
   ]
 }}"""
 
-CONTEXT_RECALL_PROMPT = """Anda adalah evaluator RAGAS untuk metrik Context Recall pada domain Hukum Perikanan Indonesia.
-Tugas Anda:
-1. Pecahlah JAWABAN ACUAN (Ground Truth) menjadi kalimat-kalimat pernyataan/klaim kunci.
-2. Untuk setiap pernyataan pada JAWABAN ACUAN, tentukan apakah informasi tersebut dapat ditemukan atau diatribusikan pada KONTEKS yang diambil sistem.
-3. Berikan alasan penalaran (reason) yang jelas dan nilai attributed: 1 jika didukung oleh konteks, atau 0 jika tidak ditemukan di dalam konteks.
+CONTEXT_RECALL_NLI_PROMPT = """Anda adalah evaluator RAGAS yang ketat untuk metrik Context Recall pada domain Hukum Perikanan Indonesia.
+Tugas Anda adalah memeriksa apakah setiap pernyataan dari JAWABAN ACUAN (Ground Truth) dapat ditemukan atau diatribusikan secara EKSPLISIT pada BUKTI KONTEKS yang diambil sistem.
+
+Aturan Penilaian Ketat:
+1. Berikan attributed: 1 HANYA jika informasi pada klaim benar-benar ditemukan secara eksplisit di dalam BUKTI KONTEKS. Jika klaim merujuk nomor Pasal/Ayat atau nominal sanksi spesifik, bukti harus memuat ketentuan yang bersesuaian secara eksplisit (JANGAN memberi nilai 1 hanya karena kemiripan topik umum atau asumsi implisit).
+2. Berikan attributed: 0 jika klaim atau dasar pasalnya tidak ditemukan di dalam BUKTI KONTEKS.
+3. Anda boleh menggabungkan bukti dari beberapa potongan berbeda di dalam BUKTI KONTEKS (multi-hop) selama seluruh unsurnya benar-benar tertulis di bukti.
+4. Pada field "reason", berikan alasan yang jelas dalam Bahasa Indonesia dan hanya kutip `chunk_id` yang benar-benar ada di BUKTI KONTEKS.
 
 PERTANYAAN:
 {question}
 
-KONTEKS YANG DIAMBIL (RETRIEVED CONTEXT):
+BUKTI KONTEKS (GABUNGAN DARI SELURUH POTONGAN):
 {context}
 
-JAWABAN ACUAN (GROUND TRUTH):
-{ground_truth}
+DAFTAR PERNYATAAN JAWABAN ACUAN (GROUND TRUTH STATEMENTS):
+{statements_json}
 
 Keluarkan HANYA dalam format JSON valid berikut (tanpa teks tambahan):
 {{
   "classifications": [
     {{
-      "statement": "<kalimat/klaim dari jawaban acuan>",
-      "reason": "<alasan mengapa klaim ini ditemukan atau tidak ditemukan di dalam konteks>",
+      "statement": "<isi pernyataan acuan persis dari daftar>",
+      "reason": "<alasan mengapa klaim ini ditemukan secara eksplisit atau tidak ditemukan di dalam bukti konteks>",
       "attributed": 1
     }}
   ]
 }}"""
 
-ANSWER_CORRECTNESS_PROMPT = """Anda adalah evaluator RAGAS untuk metrik Answer Correctness pada domain Hukum Perikanan Indonesia.
+ANSWER_CORRECTNESS_PROMPT = """Anda adalah evaluator RAGAS yang ketat untuk metrik Answer Correctness pada domain Hukum Perikanan Indonesia.
 Bandingkan pernyataan-pernyataan faktual dalam JAWABAN SISTEM (response) terhadap JAWABAN ACUAN (reference / ground truth) untuk PERTANYAAN berikut.
 
-Klasifikasikan setiap pernyataan ke dalam tiga kategori:
-- TP (True Positive): Pernyataan yang ada di JAWABAN SISTEM dan didukung/sesuai dengan JAWABAN ACUAN.
-- FP (False Positive): Pernyataan yang ada di JAWABAN SISTEM tetapi TIDAK didukung atau bertentangan dengan JAWABAN ACUAN.
-- FN (False Negative): Pernyataan penting dari JAWABAN ACUAN yang TIDAK disebutkan di dalam JAWABAN SISTEM.
+Klasifikasikan setiap pernyataan ke dalam tiga kategori secara tegas:
+- TP (True Positive): Pernyataan di JAWABAN SISTEM yang secara substansi DAN dasar hukum (nomor Pasal/Ayat/sanksi jika disebutkan) sesuai dengan JAWABAN ACUAN. Jangan masukkan ke TP jika nomor pasal atau ketentuan sanksinya keliru.
+- FP (False Positive): Pernyataan di JAWABAN SISTEM yang salah pasal, keliru sanksi, bertentangan, atau tidak didukung oleh JAWABAN ACUAN.
+- FN (False Negative): Pernyataan penting (termasuk pasal acuan atau unsur sanksi utama) dari JAWABAN ACUAN yang tidak disebutkan di dalam JAWABAN SISTEM.
 
 Selain itu:
-- Tuliskan ringkasan penalaran menyeluruh pada field "reasoning" dalam Bahasa Indonesia yang menjelaskan mengapa pernyataan-pernyataan tersebut masuk ke dalam TP, FP, dan FN.
-- Berikan nilai "similarity_score" (skala 0.0 hingga 1.0) yang mengukur kemiripan semantik secara keseluruhan antara JAWABAN SISTEM dan JAWABAN ACUAN.
+- Tuliskan ringkasan penalaran menyeluruh pada field "reasoning" dalam Bahasa Indonesia yang menjelaskan alasan klasifikasi TP, FP, dan FN.
+- Berikan nilai "similarity_score" (skala 0.0 hingga 1.0) sebagai estimasi cadangan kemiripan semantik keseluruhan.
 
 PERTANYAAN:
 {question}
@@ -168,7 +199,7 @@ Keluarkan HANYA dalam format JSON valid berikut (tanpa teks tambahan):
   "FP": [
     {{
       "statement": "<pernyataan FP>",
-      "reason": "<alasan mengapa pernyataan ini tidak ada atau tidak sesuai dengan jawaban acuan>"
+      "reason": "<alasan mengapa pernyataan ini keliru atau tidak didukung oleh jawaban acuan>"
     }}
   ],
   "FN": [
@@ -183,7 +214,7 @@ Keluarkan HANYA dalam format JSON valid berikut (tanpa teks tambahan):
 
 
 # ==============================================================================
-# 2. UTILITAS PEMANGKASAN KONTEKS CERDAS & PEMBERSIH JSON
+# 2. UTILITAS PEMECAHAN KONTEKS (REGEX CHUNK-AWARE + OVERLAP) & PARSER JSON
 # ==============================================================================
 
 def _safe_parse_json(text: str) -> Dict[str, Any]:
@@ -199,7 +230,6 @@ def _safe_parse_json(text: str) -> Dict[str, Any]:
     try:
         return json.loads(text)
     except Exception:
-        # Coba perbaiki trailing comma sederhana jika ada
         cleaned = re.sub(r",\s*([\]}])", r"\1", text)
         try:
             return json.loads(cleaned)
@@ -207,26 +237,85 @@ def _safe_parse_json(text: str) -> Dict[str, Any]:
             return {}
 
 
-def prepare_context_for_prompt(raw_context: str, max_chars: int) -> str:
+def split_context_into_batches(
+    raw_context: str,
+    batch_chars: int = 25000,
+    overlap_chunks: int = 1,
+) -> List[str]:
     """
-    Menyiapkan teks konteks agar muat di dalam context window LLM.
-    Untuk konteks Federated/GraphRAG yang sangat panjang (~150.000 karakter),
-    fungsi ini mempertahankan bagian Entities dan mengambil bagian Sources
-    hingga batas `max_chars` tercapai.
+    Memecah konteks panjang (misal ~152K karakter Federated/GraphRAG) menjadi
+    daftar potongan utuh <= `batch_chars` karakter TANPA membuang bagian tengah:
+      1. Memisahkan blok `-----Entities-----` dan `-----Sources-----`.
+      2. Memecah `-----Sources-----` tepat di batas `chunk-<hash>,doc-<hash>`
+         memakai regex sehingga tidak ada pasal yang terbelah di tengah kalimat.
+      3. Mengelompokkan chunk utuh ke dalam batch <= `batch_chars` dengan
+         `overlap_chunks` tumpang tindih antar batch berurutan.
+      4. Menambahkan header penanda bagian (`=== POTONGAN KONTEKS i/N ===`).
     """
-    if not raw_context or len(raw_context) <= max_chars:
-        return raw_context
-    half_head = int(max_chars * 0.7)
-    half_tail = max_chars - half_head
-    return (
-        raw_context[:half_head]
-        + "\n\n... [KONTEKS DIPADATKAN UNTUK EFISIENSI CONTEXT WINDOW] ...\n\n"
-        + raw_context[-half_tail:]
-    )
+    if not raw_context or not raw_context.strip():
+        return []
+
+    raw_context = raw_context.strip()
+    if len(raw_context) <= batch_chars:
+        return [f"=== POTONGAN KONTEKS 1/1 ===\n{raw_context}"]
+
+    batches: List[Tuple[str, str]] = []
+
+    if "-----Sources-----" in raw_context:
+        entities_part, sources_part = raw_context.split("-----Sources-----", 1)
+        entities_part = entities_part.strip()
+        if entities_part:
+            if len(entities_part) <= batch_chars:
+                batches.append(("ENTITIES", entities_part))
+            else:
+                step_e = max(1000, batch_chars - 1000)
+                for pos in range(0, len(entities_part), step_e):
+                    batches.append(("ENTITIES", entities_part[pos : pos + batch_chars]))
+
+        # Pecah blok Sources tepat pada batas chunk_id agar pasal tetap utuh
+        raw_pieces = re.split(r"(?=chunk-[a-f0-9]+,doc-[a-f0-9]+)", sources_part)
+        clean_chunks = [
+            p.strip()
+            for p in raw_pieces
+            if p.strip() and re.match(r"^chunk-[a-f0-9]+,doc-[a-f0-9]+", p.strip())
+        ]
+
+        if clean_chunks:
+            i = 0
+            n = len(clean_chunks)
+            while i < n:
+                cur_chunks: List[str] = []
+                cur_len = 0
+                start_i = i
+                while i < n:
+                    ch = clean_chunks[i]
+                    if cur_chunks and (cur_len + len(ch) + 1 > batch_chars):
+                        break
+                    cur_chunks.append(ch)
+                    cur_len += len(ch) + 1
+                    i += 1
+                batches.append(("SOURCES", "\n".join(cur_chunks)))
+                if i < n and overlap_chunks > 0:
+                    # Mundur sebanyak overlap_chunks dengan jaminan tetap maju
+                    i = max(start_i + 1, i - overlap_chunks)
+        else:
+            step_s = max(1000, batch_chars - 1500)
+            for pos in range(0, len(sources_part), step_s):
+                batches.append(("SOURCES", sources_part[pos : pos + batch_chars]))
+    else:
+        step_c = max(1000, batch_chars - 1500)
+        for pos in range(0, len(raw_context), step_c):
+            batches.append(("CONTEXT", raw_context[pos : pos + batch_chars]))
+
+    total = len(batches)
+    return [
+        f"=== POTONGAN KONTEKS {idx + 1}/{total} ({kind}) ===\n{text}"
+        for idx, (kind, text) in enumerate(batches)
+    ]
 
 
 # ==============================================================================
-# 3. CLIENT LLM JUDGE & EMBEDDING (OPENAI GPT-4O & OLLAMA GEMMA4 THINK:FALSE)
+# 3. CLIENT LLM JUDGE & EMBEDDING SERAGAM (BGE-M3:LATEST UNTUK SEMUA MODEL)
 # ==============================================================================
 
 def call_llm_json(
@@ -234,15 +323,14 @@ def call_llm_json(
     provider: str = "ollama",
     model: str = "gemma4:26b",
     ollama_host: str = "http://127.0.0.1:11435",
-    think: bool = False,
-    num_ctx: int = 32768,
+    think: Optional[bool] = False,
+    num_ctx: int = 16384,
     num_predict: int = 2048,
     max_retries: int = 4,
 ) -> Dict[str, Any]:
     """
     Memanggil OpenAI Chat Completions API (gpt-4o) atau Ollama Chat API
-    (gemma4:26b / gemma4:31b dengan parameter `"think": False`).
-    Dilengkapi mekanisme retry & fallback `num_ctx` otomatis jika terjadi OOM/500.
+    (gemma3:12b, gemma4:26b, gemma4:31b; flag `"think"` hanya dikirim jika tidak None).
     """
     if provider == "openai" or model.lower().startswith("gpt-"):
         api_key = os.environ.get("OPENAI_API_KEY", "").strip()
@@ -281,7 +369,7 @@ def call_llm_json(
                 resp.raise_for_status()
                 content = resp.json()["choices"][0]["message"]["content"]
                 parsed = _safe_parse_json(content)
-                if parsed:
+                if parsed is not None and isinstance(parsed, dict) and len(parsed) > 0:
                     return parsed
             except Exception as e:
                 last_err = e
@@ -290,18 +378,17 @@ def call_llm_json(
                 time.sleep(wait_s)
         raise RuntimeError(f"Gagal memanggil OpenAI {model} setelah {max_retries} percobaan: {last_err}")
 
-    # Provider: Ollama (/api/chat) dengan "think": False
+    # Provider: Ollama (/api/chat) dengan dukungan opsional "think"
     base_url = ollama_host.rstrip("/")
     if not base_url.startswith("http://") and not base_url.startswith("https://"):
         base_url = f"http://{base_url}"
     chat_url = f"{base_url}/api/chat"
 
     current_ctx = num_ctx
-    current_prompt = prompt
     last_err = None
 
     for attempt in range(1, max_retries + 1):
-        payload = {
+        payload: Dict[str, Any] = {
             "model": model,
             "messages": [
                 {
@@ -311,17 +398,19 @@ def call_llm_json(
                         "Selalu keluarkan respons HANYA dalam format JSON valid."
                     ),
                 },
-                {"role": "user", "content": current_prompt},
+                {"role": "user", "content": prompt},
             ],
             "stream": False,
             "format": "json",
-            "think": bool(think),  # Wajib False untuk gemma4:26b & gemma4:31b think:false
             "options": {
                 "temperature": 0.0,
                 "num_ctx": current_ctx,
                 "num_predict": num_predict,
             },
         }
+        # Hanya kirim flag "think" untuk model yang mendukung (gemma4); gemma3 tidak pakai flag ini
+        if think is not None:
+            payload["think"] = bool(think)
         try:
             resp = requests.post(chat_url, json=payload, timeout=360)
             if resp.status_code == 404:
@@ -334,7 +423,7 @@ def call_llm_json(
             data = resp.json()
             content = data.get("message", {}).get("content", "") or data.get("response", "")
             parsed = _safe_parse_json(content)
-            if parsed:
+            if parsed is not None and isinstance(parsed, dict) and len(parsed) > 0:
                 return parsed
             raise ValueError(f"Output JSON kosong atau tidak valid: {content[:200]}")
         except Exception as e:
@@ -345,11 +434,8 @@ def call_llm_json(
                 f"Menunggu {wait_s}s setelah error: {e}",
                 flush=True,
             )
-            # Jika gagal karena ukuran konteks terlalu besar / HTTP 500, kurangi panjang prompt & num_ctx
-            if len(current_prompt) > 45000:
-                current_prompt = prepare_context_for_prompt(current_prompt, max(35000, len(current_prompt) // 2))
-            if current_ctx > 16384:
-                current_ctx = 16384
+            if current_ctx > 12288:
+                current_ctx = 12288
             time.sleep(wait_s)
 
     print(f"[WARNING] Gagal memperoleh JSON valid dari Ollama {model}: {last_err}", flush=True)
@@ -359,24 +445,24 @@ def call_llm_json(
 def compute_embedding_similarity(
     text_a: str,
     text_b: str,
-    provider: str = "ollama",
+    embed_provider: str = "ollama",
     ollama_host: str = "http://127.0.0.1:11435",
-    ollama_embed_model: str = "bge-m3:latest",
-    openai_embed_model: str = "text-embedding-3-small",
+    embed_model: str = "bge-m3:latest",
 ) -> Optional[float]:
     """
     Menghitung cosine similarity antara `response` dan `reference` menggunakan
-    embedding (OpenAI `text-embedding-3-small` atau Ollama `bge-m3:latest`).
-    Jika endpoint embedding tidak tersedia, mengembalikan None agar otomatis
-    menggunakan `similarity_score` dari LLM Judge.
+    model embedding SERAGAM untuk semua LLM judge (default: Ollama `bge-m3:latest`).
+    Dipisahkan dari provider LLM judge agar `gpt-4o`, `gemma3:12b`, `gemma4:26b`,
+    dan `gemma4:31b` menggunakan alat ukur embedding yang 100% setara.
     """
     if not text_a.strip() or not text_b.strip():
         return 0.0
 
-    # 1. Coba OpenAI Embedding jika provider == openai
-    if provider == "openai":
+    if embed_provider == "openai":
         api_key = os.environ.get("OPENAI_API_KEY", "").strip()
-        if api_key:
+        if not api_key:
+            raise ValueError("OPENAI_API_KEY diperlukan saat --embed-provider=openai.")
+        for attempt in range(1, 4):
             try:
                 resp = requests.post(
                     "https://api.openai.com/v1/embeddings",
@@ -385,7 +471,7 @@ def compute_embedding_similarity(
                         "Content-Type": "application/json",
                     },
                     json={
-                        "model": openai_embed_model,
+                        "model": embed_model,
                         "input": [text_a[:8000], text_b[:8000]],
                     },
                     timeout=60,
@@ -397,35 +483,160 @@ def compute_embedding_similarity(
                 denom = np.linalg.norm(vec_a) * np.linalg.norm(vec_b)
                 if denom > 0:
                     return float(np.clip(np.dot(vec_a, vec_b) / denom, 0.0, 1.0))
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"[RETRY Embed OpenAI {attempt}/3] {e}", flush=True)
+                time.sleep(attempt * 2)
+        return None
 
-    # 2. Coba Ollama Embedding (bge-m3:latest)
+    # Default: Ollama Embedding (`bge-m3:latest`) untuk SEMUA model judge (termasuk GPT-4o)
     base_url = ollama_host.rstrip("/")
     if not base_url.startswith("http://") and not base_url.startswith("https://"):
         base_url = f"http://{base_url}"
-    try:
-        resp = requests.post(
-            f"{base_url}/api/embed",
-            json={"model": ollama_embed_model, "input": [text_a[:8000], text_b[:8000]]},
-            timeout=60,
-        )
-        if resp.status_code == 200 and "embeddings" in resp.json():
-            embs = resp.json()["embeddings"]
-            vec_a = np.array(embs[0], dtype=np.float64)
-            vec_b = np.array(embs[1], dtype=np.float64)
-            denom = np.linalg.norm(vec_a) * np.linalg.norm(vec_b)
-            if denom > 0:
-                return float(np.clip(np.dot(vec_a, vec_b) / denom, 0.0, 1.0))
-    except Exception:
-        pass
+
+    for attempt in range(1, 4):
+        try:
+            resp = requests.post(
+                f"{base_url}/api/embed",
+                json={"model": embed_model, "input": [text_a[:8000], text_b[:8000]]},
+                timeout=60,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            if "embeddings" in payload and len(payload["embeddings"]) == 2:
+                embs = payload["embeddings"]
+                vec_a = np.array(embs[0], dtype=np.float64)
+                vec_b = np.array(embs[1], dtype=np.float64)
+                denom = np.linalg.norm(vec_a) * np.linalg.norm(vec_b)
+                if denom > 0:
+                    return float(np.clip(np.dot(vec_a, vec_b) / denom, 0.0, 1.0))
+        except Exception as e:
+            print(f"[RETRY Embed Ollama {embed_model} {attempt}/3] {e}", flush=True)
+            time.sleep(attempt * 2)
 
     return None
 
 
+def verify_embedding_ready(
+    embed_provider: str,
+    ollama_host: str,
+    embed_model: str,
+) -> None:
+    """
+    Preflight check di awal eksekusi agar jika server Ollama (`bge-m3:latest`)
+    belum aktif (khususnya saat menjalankan `--judge gpt-4o`), skrip langsung
+    memberi peringatan jelas sebelum mulai mengevaluasi 100 baris.
+    """
+    sim = compute_embedding_similarity(
+        text_a="Pasal 93 ayat (2) UU Nomor 45 Tahun 2009 tentang Perikanan.",
+        text_b="Ketentuan pidana perikanan dalam UU 45 Tahun 2009.",
+        embed_provider=embed_provider,
+        ollama_host=ollama_host,
+        embed_model=embed_model,
+    )
+    if sim is None:
+        raise RuntimeError(
+            f"[ERROR EMBEDDING] Gagal terhubung ke model embedding '{embed_model}' "
+            f"(provider={embed_provider}, ollama_host={ollama_host}).\n"
+            f"Pastikan Ollama sudah berjalan dan model '{embed_model}' tersedia "
+            f"agar seluruh judge (termasuk GPT-4o) memakai embedding yang 100% seragam."
+        )
+    print(f"[OK] Preflight embedding '{embed_model}' ({embed_provider}) berhasil (test sim={sim:.4f}).", flush=True)
+
+
 # ==============================================================================
-# 4. EVALUATOR 3 METRIK RAGAS PER BARIS (FAITHFULNESS, CONTEXT RECALL, ANSWER CORRECTNESS)
+# 4. TAHAP EVIDENCE MAP -> FINAL REDUCE (MEMBACA 100% KONTEKS + MULTI-HOP)
 # ==============================================================================
+
+def extract_evidence_map_reduce(
+    question: str,
+    statements: List[str],
+    raw_context: str,
+    provider: str,
+    model: str,
+    ollama_host: str,
+    think: Optional[bool],
+    num_ctx: int,
+    batch_chars: int = 25000,
+    overlap_chunks: int = 1,
+    max_reduced_chars: int = 32000,
+) -> str:
+    """
+    Menyisir 100% potongan konteks dari awal hingga ujung (tahap MAP):
+    - Jika `len(raw_context) <= batch_chars`, langsung mengembalikan `raw_context` utuh
+      tanpa perlu tahap MAP tambahan.
+    - Jika panjang (~152K karakter), memecah dengan regex di batas `chunk_id` + overlap,
+      mengekstrak bukti/pasal relevan dari setiap batch, membuang noise lintas UU,
+      lalu menggabungkan seluruh bukti ke satu konteks bersih untuk tahap REDUCE.
+    """
+    if not raw_context or not raw_context.strip():
+        return "[KONTEKS KOSONG]"
+
+    if len(raw_context) <= batch_chars:
+        return raw_context
+
+    batches = split_context_into_batches(
+        raw_context=raw_context,
+        batch_chars=batch_chars,
+        overlap_chunks=overlap_chunks,
+    )
+    stmts_json = json.dumps(statements, ensure_ascii=False, indent=2)
+
+    collected_lines: List[str] = []
+    seen_fingerprints = set()
+
+    for b_idx, batch_text in enumerate(batches, start=1):
+        ev_json = call_llm_json(
+            EVIDENCE_EXTRACTOR_PROMPT.format(
+                question=question,
+                statements_json=stmts_json,
+                context_batch=batch_text,
+            ),
+            provider=provider,
+            model=model,
+            ollama_host=ollama_host,
+            think=think,
+            num_ctx=num_ctx,
+            num_predict=1536,
+        )
+        ev_list = ev_json.get("evidences", [])
+        if not isinstance(ev_list, list):
+            continue
+
+        for item in ev_list:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("chunk_id", "")).strip() or f"BATCH_{b_idx}"
+            excerpt = str(item.get("excerpt", "")).strip()
+            if not excerpt:
+                continue
+            # Validasi anti-halusinasi chunk_id: jika menyebut chunk-..., pastikan eksis di raw_context
+            if cid.startswith("chunk-") and cid not in raw_context:
+                cid = f"BATCH_{b_idx}"
+            fp = (cid, re.sub(r"\s+", " ", excerpt.lower())[:140])
+            if fp in seen_fingerprints:
+                continue
+            seen_fingerprints.add(fp)
+            collected_lines.append(f"- [{cid} | Bagian {b_idx}/{len(batches)}] {excerpt}")
+
+    if not collected_lines:
+        return (
+            "[TIDAK DITEMUKAN BUKTI RELEVAN DI SELURUH "
+            f"{len(batches)} POTONGAN KONTEKS YANG DIPERIKSA]"
+        )
+
+    reduced = "\n".join(collected_lines)
+    if len(reduced) > max_reduced_chars:
+        reduced = reduced[:max_reduced_chars] + "\n... [BUKTI TAMBAHAN DIPADATKAN]"
+    return reduced
+
+
+# ==============================================================================
+# 5. EVALUATOR 3 METRIK RAGAS PER BARIS
+# ==============================================================================
+
+def _fallback_split_sentences(text: str) -> List[str]:
+    return [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+
 
 def evaluate_single_row(
     row_idx: int,
@@ -434,17 +645,16 @@ def evaluate_single_row(
     provider: str,
     model: str,
     ollama_host: str,
-    think: bool,
+    think: Optional[bool],
     num_ctx: int,
-    max_context_chars: int,
+    batch_chars: int,
+    overlap_chunks: int,
+    embed_provider: str,
     embed_model: str,
 ) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
     """
-    Mengevaluasi 1 baris data Scenario-Perikanan-QA dan mengembalikan 4 dictionary:
-      1. faith_row   -> mengikuti contoh_output/faithfulness_pelayaran_indo (1).csv
-      2. recall_row  -> mengikuti contoh_output/context_recall_pelayaran_indo.csv
-      3. correct_row -> mengikuti contoh_output/answer_correctness_pelayaran.csv
-      4. combined_row-> mengikuti input/perikanan_*_eval_*judge.csv
+    Mengevaluasi 1 baris data Scenario-Perikanan-QA (tanpa mengubah data input)
+    dengan pola Evidence Map -> Final Reduce dan embedding seragam `bge-m3:latest`.
     """
     id_qa = int(row.get("ID_QA", row_idx))
     question = str(row.get("Question") or row.get("question") or "").strip()
@@ -453,11 +663,10 @@ def evaluate_single_row(
     answer = str(row.get("Answer") or row.get("response") or "").strip()
     raw_context = str(row.get("Context") or row.get("contexts") or "").strip()
 
-    prompt_context = prepare_context_for_prompt(raw_context, max_chars=max_context_chars)
     contexts_list_repr = str([raw_context])
 
     # --------------------------------------------------------------------------
-    # METRIK 1: FAITHFULNESS
+    # METRIK 1: FAITHFULNESS (Atomic Split -> Evidence Map -> Final Reduce NLI)
     # --------------------------------------------------------------------------
     stmt_json = call_llm_json(
         STATEMENT_GENERATOR_PROMPT.format(question=question, response=answer),
@@ -469,12 +678,25 @@ def evaluate_single_row(
     )
     statements = stmt_json.get("statements", [])
     if not isinstance(statements, list) or not statements:
-        statements = [s.strip() for s in re.split(r"(?<=[.!?])\s+", answer) if s.strip()]
+        statements = _fallback_split_sentences(answer)
     statements = [str(s).strip() for s in statements if str(s).strip()]
+
+    faith_evidence_ctx = extract_evidence_map_reduce(
+        question=question,
+        statements=statements,
+        raw_context=raw_context,
+        provider=provider,
+        model=model,
+        ollama_host=ollama_host,
+        think=think,
+        num_ctx=num_ctx,
+        batch_chars=batch_chars,
+        overlap_chunks=overlap_chunks,
+    )
 
     nli_json = call_llm_json(
         FAITHFULNESS_NLI_PROMPT.format(
-            context=prompt_context,
+            context=faith_evidence_ctx,
             statements_json=json.dumps(statements, ensure_ascii=False, indent=2),
         ),
         provider=provider,
@@ -529,13 +751,39 @@ def evaluate_single_row(
     }
 
     # --------------------------------------------------------------------------
-    # METRIK 2: CONTEXT RECALL
+    # METRIK 2: CONTEXT RECALL (GT Atomic Split -> Evidence Map -> Final Reduce)
     # --------------------------------------------------------------------------
+    gt_stmt_json = call_llm_json(
+        GT_STATEMENT_GENERATOR_PROMPT.format(question=question, ground_truth=ground_truth),
+        provider=provider,
+        model=model,
+        ollama_host=ollama_host,
+        think=think,
+        num_ctx=min(num_ctx, 16384),
+    )
+    gt_statements = gt_stmt_json.get("statements", [])
+    if not isinstance(gt_statements, list) or not gt_statements:
+        gt_statements = _fallback_split_sentences(ground_truth)
+    gt_statements = [str(s).strip() for s in gt_statements if str(s).strip()]
+
+    cr_evidence_ctx = extract_evidence_map_reduce(
+        question=question,
+        statements=gt_statements,
+        raw_context=raw_context,
+        provider=provider,
+        model=model,
+        ollama_host=ollama_host,
+        think=think,
+        num_ctx=num_ctx,
+        batch_chars=batch_chars,
+        overlap_chunks=overlap_chunks,
+    )
+
     cr_json = call_llm_json(
-        CONTEXT_RECALL_PROMPT.format(
+        CONTEXT_RECALL_NLI_PROMPT.format(
             question=question,
-            context=prompt_context,
-            ground_truth=ground_truth,
+            context=cr_evidence_ctx,
+            statements_json=json.dumps(gt_statements, ensure_ascii=False, indent=2),
         ),
         provider=provider,
         model=model,
@@ -551,10 +799,10 @@ def evaluate_single_row(
     cr_explanations: List[str] = []
     cr_attributed_count = 0
 
-    for item in cr_raw:
+    for idx_c, item in enumerate(cr_raw):
         if not isinstance(item, dict):
             continue
-        stmt_str = str(item.get("statement", "")).strip()
+        stmt_str = str(item.get("statement") or (gt_statements[idx_c] if idx_c < len(gt_statements) else "")).strip()
         reason_str = str(item.get("reason", "")).strip()
         raw_attr = item.get("attributed", item.get("verdict", 0))
         try:
@@ -589,7 +837,7 @@ def evaluate_single_row(
     }
 
     # --------------------------------------------------------------------------
-    # METRIK 3: ANSWER CORRECTNESS
+    # METRIK 3: ANSWER CORRECTNESS (Strict F1 + Standardized Embedding bge-m3)
     # --------------------------------------------------------------------------
     is_exact_match = answer.strip().lower() == ground_truth.strip().lower() and bool(answer.strip())
 
@@ -638,7 +886,6 @@ def evaluate_single_row(
     denom_f1 = tp_count + 0.5 * (fp_count + fn_count)
     f1_score = float(tp_count / denom_f1) if denom_f1 > 0 else (1.0 if is_exact_match else 0.0)
 
-    # Hitung semantic similarity (embedding cosine similarity dengan fallback ke LLM similarity_score)
     llm_sim = ac_json.get("similarity_score", None)
     try:
         llm_sim_val = float(llm_sim) if llm_sim is not None else 0.0
@@ -648,10 +895,15 @@ def evaluate_single_row(
     emb_sim_val = compute_embedding_similarity(
         text_a=answer,
         text_b=ground_truth,
-        provider=provider,
+        embed_provider=embed_provider,
         ollama_host=ollama_host,
-        ollama_embed_model=embed_model,
+        embed_model=embed_model,
     )
+    if emb_sim_val is None:
+        print(
+            f"[WARNING Row {id_qa}] Embedding '{embed_model}' gagal, menggunakan fallback LLM similarity.",
+            flush=True,
+        )
     similarity_score = 1.0 if is_exact_match else (emb_sim_val if emb_sim_val is not None else llm_sim_val)
     answer_correctness_score = 1.0 if is_exact_match else float(0.75 * f1_score + 0.25 * similarity_score)
 
@@ -729,7 +981,7 @@ def evaluate_single_row(
 
 
 # ==============================================================================
-# 5. PIPELINE EKSEKUSI DATASET & PENYIMPANAN INCREMENTAL
+# 6. PIPELINE EKSEKUSI DATASET & PENYIMPANAN INCREMENTAL (TERPISAH `_adjusted`)
 # ==============================================================================
 
 def run_evaluation_for_dataset(
@@ -739,10 +991,13 @@ def run_evaluation_for_dataset(
     model: str,
     judge_tag: str,
     output_dir: str,
+    run_suffix: str = "adjusted",
     ollama_host: str = "http://127.0.0.1:11435",
-    think: bool = False,
-    num_ctx: int = 32768,
-    max_context_chars: int = 80000,
+    think: Optional[bool] = False,
+    num_ctx: int = 16384,
+    batch_chars: int = 25000,
+    overlap_chunks: int = 1,
+    embed_provider: str = "ollama",
     embed_model: str = "bge-m3:latest",
     max_rows: Optional[int] = None,
     resume: bool = True,
@@ -752,17 +1007,18 @@ def run_evaluation_for_dataset(
         df_in = df_in.head(max_rows)
 
     sys_tag = f"{system_name}_{judge_tag}"
-    target_dir = Path(output_dir) / f"{system_name}_{judge_tag}"
+    suffix_part = f"_{run_suffix.strip('_')}" if run_suffix and run_suffix.strip() else ""
+    target_dir = Path(output_dir) / f"{sys_tag}{suffix_part}"
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    # Path ke 3 file per-metrik (sesuai contoh_output/)
-    faith_csv_path = target_dir / f"faithfulness_perikanan_{sys_tag}.csv"
-    recall_csv_path = target_dir / f"context_recall_perikanan_{sys_tag}.csv"
-    correct_csv_path = target_dir / f"answer_correctness_perikanan_{sys_tag}.csv"
+    # Path ke 3 file per-metrik dengan akhiran `_adjusted` (tidak menimpa output lama)
+    faith_csv_path = target_dir / f"faithfulness_perikanan_{sys_tag}{suffix_part}.csv"
+    recall_csv_path = target_dir / f"context_recall_perikanan_{sys_tag}{suffix_part}.csv"
+    correct_csv_path = target_dir / f"answer_correctness_perikanan_{sys_tag}{suffix_part}.csv"
 
-    # Path ke 2 file gabungan + summary (sesuai input/perikanan_*_eval_*judge.csv)
-    combined_csv_path = target_dir / f"perikanan_{system_name}_eval_{judge_tag}judge.csv"
-    summary_csv_path = target_dir / f"perikanan_{system_name}_eval_{judge_tag}judge_summary.csv"
+    # Path ke 2 file gabungan + summary dengan akhiran `_adjusted`
+    combined_csv_path = target_dir / f"perikanan_{system_name}_eval_{judge_tag}judge{suffix_part}.csv"
+    summary_csv_path = target_dir / f"perikanan_{system_name}_eval_{judge_tag}judge{suffix_part}_summary.csv"
 
     faith_rows: List[Dict[str, Any]] = []
     recall_rows: List[Dict[str, Any]] = []
@@ -778,10 +1034,10 @@ def run_evaluation_for_dataset(
         and combined_csv_path.exists()
     ):
         try:
-            faith_rows = pd.read_csv(faith_csv_path).to_dict("records")
-            recall_rows = pd.read_csv(recall_csv_path).to_dict("records")
-            correct_rows = pd.read_csv(correct_csv_path).to_dict("records")
-            combined_rows = pd.read_csv(combined_csv_path).to_dict("records")
+            faith_rows = [{str(k): v for k, v in r.items()} for r in pd.read_csv(faith_csv_path).to_dict("records")]
+            recall_rows = [{str(k): v for k, v in r.items()} for r in pd.read_csv(recall_csv_path).to_dict("records")]
+            correct_rows = [{str(k): v for k, v in r.items()} for r in pd.read_csv(correct_csv_path).to_dict("records")]
+            combined_rows = [{str(k): v for k, v in r.items()} for r in pd.read_csv(combined_csv_path).to_dict("records")]
             start_idx = min(len(faith_rows), len(recall_rows), len(correct_rows), len(combined_rows))
             faith_rows = faith_rows[:start_idx]
             recall_rows = recall_rows[:start_idx]
@@ -795,16 +1051,22 @@ def run_evaluation_for_dataset(
             start_idx = 0
 
     print("=" * 78)
-    print(f"EVALUASI RAGAS SCENARIO-PERIKANAN-QA + REASONING")
+    print("EVALUASI RAGAS SCENARIO-PERIKANAN-QA (ADJUSTED: MAP-REDUCE + UNIFIED BGE-M3)")
     print(f"  Input CSV      : {input_csv} ({len(df_in)} baris)")
     print(f"  Sistem RAG     : {system_name}")
-    print(f"  Judge LLM      : {provider} / {model} (think={think})")
-    print(f"  Tag Kolom      : {sys_tag}")
-    print(f"  Output Folder  : {target_dir}")
+    print(f"  Judge LLM      : {provider} / {model} (think={think}, num_ctx={num_ctx})")
+    print(f"  Embedding      : {embed_provider} / {embed_model} (SERAGAM)")
+    print(f"  Map-Reduce     : batch_chars={batch_chars}, overlap_chunks={overlap_chunks}")
+    print(f"  Suffix Output  : '{suffix_part}' -> {target_dir}")
     print("=" * 78)
 
-    for idx in tqdm(range(start_idx, len(df_in)), initial=start_idx, total=len(df_in), desc=f"RAGAS [{sys_tag}]"):
-        row_dict = df_in.iloc[idx].to_dict()
+    for idx in tqdm(
+        range(start_idx, len(df_in)),
+        initial=start_idx,
+        total=len(df_in),
+        desc=f"RAGAS [{sys_tag}{suffix_part}]",
+    ):
+        row_dict = {str(k): v for k, v in df_in.iloc[idx].to_dict().items()}
         f_row, r_row, c_row, comb_row = evaluate_single_row(
             row_idx=idx,
             row=row_dict,
@@ -814,7 +1076,9 @@ def run_evaluation_for_dataset(
             ollama_host=ollama_host,
             think=think,
             num_ctx=num_ctx,
-            max_context_chars=max_context_chars,
+            batch_chars=batch_chars,
+            overlap_chunks=overlap_chunks,
+            embed_provider=embed_provider,
             embed_model=embed_model,
         )
         faith_rows.append(f_row)
@@ -854,10 +1118,10 @@ def run_evaluation_for_dataset(
     summary_df.to_csv(summary_csv_path, index=False, encoding="utf-8")
 
     print("\n" + "-" * 78)
-    print(f"RINGKASAN HASIL EVALUASI [{sys_tag}]:")
+    print(f"RINGKASAN HASIL EVALUASI [{sys_tag}{suffix_part}]:")
     for rec in summary_records:
         print(f"  - {rec['Metric']:<22}: {rec['Mean_Score']:.4f} (N={rec['N_Scored']}/{rec['N_Rows']})")
-    print(f"File Keluaran:")
+    print("File Keluaran:")
     print(f"  1. Faithfulness       : {faith_csv_path}")
     print(f"  2. Context Recall     : {recall_csv_path}")
     print(f"  3. Answer Correctness : {correct_csv_path}")
@@ -867,44 +1131,52 @@ def run_evaluation_for_dataset(
 
 
 # ==============================================================================
-# 6. CLI ENTRYPOINT
+# 7. CLI ENTRYPOINT
 # ==============================================================================
 
-MODEL_PRESETS = {
-    "gpt-4o": {"provider": "openai", "model": "gpt-4o", "judge_tag": "gpt4o", "think": False, "max_chars": 160000},
-    "gemma4:26b": {"provider": "ollama", "model": "gemma4:26b", "judge_tag": "gemma4_26b", "think": False, "max_chars": 80000},
-    "gemma4:31b": {"provider": "ollama", "model": "gemma4:31b", "judge_tag": "gemma4_31b", "think": False, "max_chars": 80000},
+class ModelPreset(TypedDict):
+    provider: str
+    model: str
+    judge_tag: str
+    think: Optional[bool]
+
+
+MODEL_PRESETS: Dict[str, ModelPreset] = {
+    "gpt-4o": {"provider": "openai", "model": "gpt-4o", "judge_tag": "gpt4o", "think": None},
+    "gemma3:12b": {"provider": "ollama", "model": "gemma3:12b", "judge_tag": "gemma3_12b", "think": None},
+    "gemma4:26b": {"provider": "ollama", "model": "gemma4:26b", "judge_tag": "gemma4_26b", "think": False},
+    "gemma4:31b": {"provider": "ollama", "model": "gemma4:31b", "judge_tag": "gemma4_31b", "think": False},
 }
 
 DATASET_PRESETS = {
-    "naive": "input/perikanan_naive_eval_gemma3judge.csv",
     "federated": "input/perikanan_federated_eval_gemma3judge.csv",
+    "naive": "input/perikanan_naive_eval_gemma3judge.csv",
 }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Evaluator Metrik RAGAS + Reasoning (GPT-4o, Gemma4:26B think:false, Gemma4:31B think:false)"
+        description="Evaluator RAGAS Adjusted (Map-Reduce Evidence Verification + Unified bge-m3:latest Embedding)"
     )
     parser.add_argument(
         "--csv",
         type=str,
         default=None,
-        help="Path spesifik ke file CSV input. Jika dikosongkan, gunakan --dataset (naive/federated/all).",
+        help="Path spesifik ke file CSV input. Jika dikosongkan, gunakan --dataset (default: federated).",
     )
     parser.add_argument(
         "--dataset",
         type=str,
-        default="all",
-        choices=["naive", "federated", "all"],
-        help="Pilih dataset eksperimen M Arjun Dewana yang akan dievaluasi: 'naive', 'federated', atau 'all'.",
+        default="federated",
+        choices=["federated", "naive", "all"],
+        help="Dataset eksperimen M Arjun Dewana yang dievaluasi (default: 'federated').",
     )
     parser.add_argument(
         "--judge",
         type=str,
         default="all",
-        choices=["gpt-4o", "gemma4:26b", "gemma4:31b", "all"],
-        help="Pilih model LLM Judge: 'gpt-4o', 'gemma4:26b', 'gemma4:31b', atau 'all'.",
+        choices=["gpt-4o", "gemma3:12b", "gemma4:26b", "gemma4:31b", "all"],
+        help="Pilih model LLM Judge: 'gpt-4o', 'gemma3:12b', 'gemma4:26b', 'gemma4:31b', atau 'all'.",
     )
     parser.add_argument(
         "--ollama-host",
@@ -913,22 +1185,41 @@ def main() -> None:
         help="Endpoint server Ollama di HPC (default: http://127.0.0.1:11435).",
     )
     parser.add_argument(
+        "--embed-provider",
+        type=str,
+        default="ollama",
+        choices=["ollama", "openai"],
+        help="Provider embedding SERAGAM untuk semua judge (default: 'ollama').",
+    )
+    parser.add_argument(
         "--embed-model",
         type=str,
         default="bge-m3:latest",
-        help="Model embedding di Ollama untuk kemiripan semantik Answer Correctness (default: bge-m3:latest).",
+        help="Model embedding SERAGAM untuk semua judge (default: 'bge-m3:latest').",
     )
     parser.add_argument(
         "--num-ctx",
         type=int,
-        default=32768,
-        help="Ukuran context window Ollama (default: 32768).",
+        default=16384,
+        help="Ukuran context window Ollama (default: 16384 — cukup lega untuk batch <=25K karakter & hemat VRAM).",
     )
     parser.add_argument(
-        "--max-context-chars",
+        "--batch-chars",
         type=int,
-        default=None,
-        help="Batas maksimum karakter konteks yang dikirim ke prompt LLM.",
+        default=25000,
+        help="Batas maksimum karakter per potongan Map-Reduce (default: 25000).",
+    )
+    parser.add_argument(
+        "--overlap-chunks",
+        type=int,
+        default=1,
+        help="Jumlah chunk tumpang tindih antar potongan Map-Reduce agar pasal berdekatan tidak terpisah (default: 1).",
+    )
+    parser.add_argument(
+        "--run-suffix",
+        type=str,
+        default="adjusted",
+        help="Akhiran nama folder & file output agar tidak menimpa hasil lama (default: 'adjusted').",
     )
     parser.add_argument(
         "--max-rows",
@@ -939,8 +1230,8 @@ def main() -> None:
     parser.add_argument(
         "--output-dir",
         type=str,
-        default="output",
-        help="Direktori induk penyimpanan hasil evaluasi (default: output/).",
+        default="output/adjustment_output",
+        help="Direktori induk penyimpanan hasil evaluasi (default: output/adjustment_output).",
     )
     parser.add_argument(
         "--no-resume",
@@ -949,30 +1240,28 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    # Tentukan daftar dataset yang akan dievaluasi
+    # Preflight check embedding seragam sebelum mulai loop
+    verify_embedding_ready(
+        embed_provider=args.embed_provider,
+        ollama_host=args.ollama_host,
+        embed_model=args.embed_model,
+    )
+
     if args.csv:
         sys_name = "federated" if "federated" in args.csv.lower() else ("naive" if "naive" in args.csv.lower() else "custom")
         datasets_to_run = [(sys_name, args.csv)]
     elif args.dataset == "all":
-        datasets_to_run = [("naive", DATASET_PRESETS["naive"]), ("federated", DATASET_PRESETS["federated"])]
+        datasets_to_run = [("federated", DATASET_PRESETS["federated"]), ("naive", DATASET_PRESETS["naive"])]
     else:
         datasets_to_run = [(args.dataset, DATASET_PRESETS[args.dataset])]
 
-    # Tentukan daftar model judge yang akan dijalankan
-    if args.judge == "all":
-        judges_to_run = ["gpt-4o", "gemma4:26b", "gemma4:31b"]
-    else:
-        judges_to_run = [args.judge]
+    judges_to_run = ["gpt-4o", "gemma3:12b", "gemma4:26b", "gemma4:31b"] if args.judge == "all" else [args.judge]
 
     for j_key in judges_to_run:
         preset = MODEL_PRESETS[j_key]
         if preset["provider"] == "openai" and not os.environ.get("OPENAI_API_KEY", "").strip():
-            print(
-                f"[SKIP] Melewati model 'gpt-4o' karena environment variable OPENAI_API_KEY belum di-set."
-            )
+            print("[SKIP] Melewati model 'gpt-4o' karena environment variable OPENAI_API_KEY belum di-set.")
             continue
-
-        max_chars = args.max_context_chars or preset["max_chars"]
 
         for sys_name, csv_path in datasets_to_run:
             if not os.path.exists(csv_path):
@@ -985,10 +1274,13 @@ def main() -> None:
                 model=preset["model"],
                 judge_tag=preset["judge_tag"],
                 output_dir=args.output_dir,
+                run_suffix=args.run_suffix,
                 ollama_host=args.ollama_host,
-                think=preset["think"],  # False untuk gemma4:26b & gemma4:31b think:false
+                think=preset["think"],
                 num_ctx=args.num_ctx,
-                max_context_chars=max_chars,
+                batch_chars=args.batch_chars,
+                overlap_chunks=args.overlap_chunks,
+                embed_provider=args.embed_provider,
                 embed_model=args.embed_model,
                 max_rows=args.max_rows,
                 resume=not args.no_resume,

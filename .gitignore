@@ -1,2 +1,5 @@
 ﻿__pycache__/
 *.pyc
+*.b64
+*.log
+.env

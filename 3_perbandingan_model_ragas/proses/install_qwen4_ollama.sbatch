@@ -9,27 +9,24 @@
 #SBATCH --output=3_perbandingan_model_ragas/hasil/install_qwen4_%j.log
 
 # ==============================================================================
-# SLURM Batch Script: Upgrade Ollama Lokal (Non-Root) + Install Qwen 4 di HPC
+# SLURM Batch Script: Upgrade Ollama Lokal (jika perlu) + Install Qwen 4 di HPC
 #
-# Direktori Binary Ollama : $HOME/ollama_local (otomatis backup sebelum upgrade)
+# Direktori Binary Ollama : $HOME/ollama_local/bin/ollama (eksplisit, tidak pakai /bin/ollama)
 # Direktori Model Ollama  : $HOME/task/lightrag_proses/models (AMAN, tidak dihapus)
 #
 # Argumen Posisional:
 #   $1 = QWEN_MODEL_TAG : tag model Ollama yang ingin diunduh (default: qwen4:latest)
-#   $2 = SKIP_UPGRADE   : isi "skip" jika tidak ingin upgrade Ollama (default: auto-upgrade)
+#   $2 = UPGRADE_MODE   : "auto" (default: skip jika sudah >= v0.40.21), "force", atau "skip"
 #
 # Contoh Pemakaian di HPC (dari root folder ragas_task / ragas_eval):
-#   1) Upgrade Ollama ke versi terbaru + install qwen4:latest:
-#      sbatch 3_perbandingan_model_ragas/proses/install_qwen4_ollama.sbatch
-#
-#   2) Upgrade Ollama + install tag spesifik (misal qwen4:32b):
-#      sbatch 3_perbandingan_model_ragas/proses/install_qwen4_ollama.sbatch qwen4:32b
+#   sbatch 3_perbandingan_model_ragas/proses/install_qwen4_ollama.sbatch
+#   sbatch 3_perbandingan_model_ragas/proses/install_qwen4_ollama.sbatch qwen4:32b
 # ==============================================================================
 
 set -e
 
 QWEN_TAG="${1:-qwen4:latest}"
-SKIP_UPGRADE="${2:-}"
+UPGRADE_MODE="${2:-auto}"
 
 cd "${SLURM_SUBMIT_DIR:-$(pwd)}"
 mkdir -p 3_perbandingan_model_ragas/hasil
@@ -39,17 +36,35 @@ mkdir -p "$HOME/ollama_local"
 [ -f "$HOME/.bashrc" ] && source "$HOME/.bashrc"
 export PATH="$HOME/ollama_local/bin:$HOME/bin:$PATH"
 export OLLAMA_MODELS="$HOME/task/lightrag_proses/models"
+OLLAMA_BIN="$HOME/ollama_local/bin/ollama"
+
+CURRENT_VER="0.0.0"
+if [ -x "$OLLAMA_BIN" ]; then
+    CURRENT_VER=$("$OLLAMA_BIN" --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || echo "0.0.0")
+fi
 
 echo "=================================================================="
 echo "[INFO] Job ID            : ${SLURM_JOB_ID:-local}"
 echo "[INFO] OLLAMA_MODELS     : $OLLAMA_MODELS"
 echo "[INFO] Target Model      : $QWEN_TAG"
-echo "[INFO] Ollama Sebelumnya : $(which ollama 2>/dev/null || echo 'belum ada')"
-ollama --version 2>/dev/null || true
+echo "[INFO] OLLAMA_BIN        : $OLLAMA_BIN (versi terdeteksi: v$CURRENT_VER)"
+echo "[INFO] command -v ollama : $(command -v ollama 2>/dev/null || echo 'belum ada')"
 echo "=================================================================="
 
-# 1. Upgrade Ollama lokal di $HOME/ollama_local agar mendukung qwen4 (>= v0.40.21)
-if [ "$SKIP_UPGRADE" != "skip" ]; then
+# Cek apakah versi lokal sudah >= 0.40.21
+NEED_UPGRADE=0
+if [ "$UPGRADE_MODE" = "force" ]; then
+    NEED_UPGRADE=1
+elif [ "$UPGRADE_MODE" = "auto" ]; then
+    if [ ! -x "$OLLAMA_BIN" ]; then
+        NEED_UPGRADE=1
+    elif [ "$(printf '%s\n' "0.40.21" "$CURRENT_VER" | sort -V | head -n 1)" != "0.40.21" ]; then
+        NEED_UPGRADE=1
+    fi
+fi
+
+# 1. Upgrade Ollama lokal hanya jika belum >= v0.40.21 (atau UPGRADE_MODE=force)
+if [ "$NEED_UPGRADE" -eq 1 ]; then
     echo ""
     echo "=== [TAHAP 1/2] Meng-upgrade Binary Ollama Lokal di $HOME/ollama_local ==="
     BACKUP_DIR="$HOME/ollama_local_backup_$(date +%Y%m%d_%H%M%S)"
@@ -61,7 +76,6 @@ if [ "$SKIP_UPGRADE" != "skip" ]; then
     TMP_DIR="/tmp/ollama_upgrade_${SLURM_JOB_ID:-$$}"
     mkdir -p "$TMP_DIR"
 
-    # Cek URL rilis terbaru dari GitHub Releases (prioritaskan .tgz agar kompatibel tanpa zstd, fallback .tar.zst)
     DL_URL=$(curl -fsSL "https://api.github.com/repos/ollama/ollama/releases/latest" \
         | grep -oE '"browser_download_url":\s*"https://[^"]*ollama-linux-amd64\.(tgz|tar\.zst)"' \
         | sed -E 's/.*"([^"]+)"/\1/' \
@@ -78,8 +92,7 @@ if [ "$SKIP_UPGRADE" != "skip" ]; then
         if command -v zstd >/dev/null 2>&1; then
             tar --zstd -xf "$TMP_DIR/ollama.tar.zst" -C "$HOME/ollama_local"
         else
-            echo "[INFO] zstd tidak ditemukan di sistem, mencoba ekstraksi via Python zstandard / tar..."
-            python3 -c "import zstandard, tarfile, io; d=zstandard.ZstdDecompressor().stream_reader(open('$TMP_DIR/ollama.tar.zst','rb')); tarfile.open(fileobj=d, mode='r|').extractall('$HOME/ollama_local')"
+            python3 -c "import zstandard, tarfile; d=zstandard.ZstdDecompressor().stream_reader(open('$TMP_DIR/ollama.tar.zst','rb')); tarfile.open(fileobj=d, mode='r|').extractall('$HOME/ollama_local')"
         fi
     else
         curl -fL "$DL_URL" -o "$TMP_DIR/ollama.tgz"
@@ -88,10 +101,10 @@ if [ "$SKIP_UPGRADE" != "skip" ]; then
     fi
 
     rm -rf "$TMP_DIR"
-    export PATH="$HOME/ollama_local/bin:$HOME/bin:$PATH"
     echo "[OK] Upgrade Ollama selesai! Versi sekarang:"
-    which ollama
-    ollama --version
+    "$OLLAMA_BIN" --version || true
+else
+    echo "[INFO] Ollama lokal sudah v$CURRENT_VER (>= v0.40.21) — melewati unduh ulang binary."
 fi
 
 # 2. Nyalakan server Ollama lokal di compute node (Port Dinamis)
@@ -99,8 +112,8 @@ PORT=$((11600 + (${SLURM_JOB_ID:-100} % 1000)))
 export OLLAMA_HOST="http://127.0.0.1:$PORT"
 
 echo ""
-echo "=== [TAHAP 2/2] Menyalakan Ollama & Mengunduh $QWEN_TAG ==="
-OLLAMA_HOST="127.0.0.1:$PORT" ollama serve >"/tmp/ollama_install_${SLURM_JOB_ID:-local}.log" 2>&1 &
+echo "=== [TAHAP 2/2] Menyalakan Ollama v$CURRENT_VER & Mengunduh $QWEN_TAG ==="
+OLLAMA_HOST="127.0.0.1:$PORT" "$OLLAMA_BIN" serve >"/tmp/ollama_install_${SLURM_JOB_ID:-local}.log" 2>&1 &
 OLLAMA_PID=$!
 trap 'kill $OLLAMA_PID 2>/dev/null || true' EXIT
 
@@ -114,18 +127,18 @@ done
 
 echo ""
 echo "--- Daftar Model Sebelum Pull ($OLLAMA_MODELS) ---"
-OLLAMA_HOST="$OLLAMA_HOST" ollama list || true
+OLLAMA_HOST="$OLLAMA_HOST" "$OLLAMA_BIN" list || true
 
 echo ""
 echo "--- Mengunduh $QWEN_TAG ---"
-OLLAMA_HOST="$OLLAMA_HOST" ollama pull "$QWEN_TAG"
+OLLAMA_HOST="$OLLAMA_HOST" "$OLLAMA_BIN" pull "$QWEN_TAG"
 
 echo ""
 echo "--- Daftar Model Sesudah Pull ($OLLAMA_MODELS) ---"
-OLLAMA_HOST="$OLLAMA_HOST" ollama list
+OLLAMA_HOST="$OLLAMA_HOST" "$OLLAMA_BIN" list
 echo ""
 echo "[INFO] Total ukuran folder model:"
 du -sh "$OLLAMA_MODELS"
 echo "=================================================================="
-echo "[SELESAI] Ollama ter-upgrade & model $QWEN_TAG berhasil terpasang!"
+echo "[SELESAI] Model $QWEN_TAG berhasil terpasang di $OLLAMA_MODELS!"
 echo "=================================================================="
